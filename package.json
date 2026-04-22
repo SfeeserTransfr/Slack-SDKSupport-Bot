@@ -1,0 +1,20 @@
+{
+  "name": "sdk-support-bot",
+  "version": "1.0.0",
+  "description": "Slackbot that finds similar past threads in #sdk2-sim-support and suggests solutions",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "build-cache": "node src/build-cache.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.32.0",
+    "@slack/bolt": "^4.1.0",
+    "dotenv": "^16.4.5"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
