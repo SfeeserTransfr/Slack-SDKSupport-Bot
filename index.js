@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import bolt from '@slack/bolt';
-const { App } = bolt;
+const { App, LogLevel } = bolt;
 import { ThreadCache } from './thread-cache.js';
 import { SimilarityMatcher } from './matcher.js';
 
@@ -8,18 +8,25 @@ const {
   SLACK_BOT_TOKEN,
   SLACK_APP_TOKEN,
   SLACK_SIGNING_SECRET,
-  ANTHROPIC_API_KEY,
   SUPPORT_CHANNEL_ID,
-  HISTORY_DAYS = '90',
+  HISTORY_DAYS = '360',
   CONFIDENCE_THRESHOLD = '0.55',
+  MAX_MATCHER_CANDIDATES = '50',
+  REBUILD_INTERVAL_DAYS = '7',
   USE_SOCKET_MODE = 'true',
   PORT = '3000',
 } = process.env;
 
+const historyDays = parseInt(HISTORY_DAYS, 10);
+const maxCandidates = parseInt(MAX_MATCHER_CANDIDATES, 10);
+const rebuildIntervalDays = parseInt(REBUILD_INTERVAL_DAYS, 10);
+const rebuildIntervalMs = rebuildIntervalDays * 24 * 60 * 60 * 1000;
+
 // Fail fast if anything's missing — these errors are way easier to debug at startup.
+// Note: no Anthropic credentials needed here. The matcher uses your local Claude Code
+// auth (your Pro/Max subscription) via the Agent SDK.
 for (const [k, v] of Object.entries({
   SLACK_BOT_TOKEN,
-  ANTHROPIC_API_KEY,
   SUPPORT_CHANNEL_ID,
 })) {
   if (!v) throw new Error(`Missing required env var: ${k}`);
@@ -31,16 +38,16 @@ const app = new App({
   signingSecret: SLACK_SIGNING_SECRET,
   socketMode: useSocket,
   appToken: useSocket ? SLACK_APP_TOKEN : undefined,
+  logLevel: LogLevel.DEBUG,
 });
 
 const cache = new ThreadCache({
   slackClient: app.client,
   channelId: SUPPORT_CHANNEL_ID,
-  historyDays: parseInt(HISTORY_DAYS, 10),
+  historyDays,
 });
 
 const matcher = new SimilarityMatcher({
-  apiKey: ANTHROPIC_API_KEY,
   threshold: parseFloat(CONFIDENCE_THRESHOLD),
 });
 
@@ -53,34 +60,59 @@ const handledMessages = new Set();
  * We deliberately ignore: replies (thread_ts ≠ ts), bot messages, edits, joins.
  */
 app.message(async ({ message, client, logger }) => {
-  // Channel filter — only the channel we care about
-  if (message.channel !== SUPPORT_CHANNEL_ID) return;
+  logger.info(
+    `[event] channel=${message.channel} ts=${message.ts} thread_ts=${message.thread_ts || '-'} subtype=${message.subtype || '-'} bot_id=${message.bot_id || '-'} text="${(message.text || '').slice(0, 60)}"`,
+  );
 
-  // Skip thread replies — only act on top-level questions
-  if (message.thread_ts && message.thread_ts !== message.ts) return;
+  if (message.channel !== SUPPORT_CHANNEL_ID) {
+    logger.info(`[skip] wrong channel (got ${message.channel}, want ${SUPPORT_CHANNEL_ID})`);
+    return;
+  }
 
-  // Skip bot messages (including our own) and edits/joins/etc.
-  if (message.subtype || message.bot_id) return;
+  if (message.thread_ts && message.thread_ts !== message.ts) {
+    logger.info('[skip] thread reply, not top-level');
+    return;
+  }
 
-  // Dedupe: Slack can deliver the same event twice if we don't ack fast enough
-  if (handledMessages.has(message.ts)) return;
+  if (message.subtype || message.bot_id) {
+    logger.info(`[skip] subtype=${message.subtype} bot_id=${message.bot_id}`);
+    return;
+  }
+
+  if (handledMessages.has(message.ts)) {
+    logger.info('[skip] duplicate event (already handled)');
+    return;
+  }
   handledMessages.add(message.ts);
 
-  // Skip really short messages (likely "hi", "anyone here?", etc.)
   const text = (message.text || '').trim();
   if (text.length < 20) {
-    logger.info(`[skip] message too short: "${text}"`);
+    logger.info(`[skip] message too short (${text.length} chars): "${text}"`);
     return;
   }
 
   logger.info(`[new] ${message.ts}: ${text.slice(0, 80)}...`);
 
   try {
-    const contextDocument = cache.toContextDocument();
-    if (!contextDocument) {
+    if (cache.threads.length === 0) {
       logger.warn('[skip] empty cache — nothing to match against yet');
       return;
     }
+
+    // Cheap lexical pre-filter: pick the top-N candidates by BM25 so we only
+    // ship a small slice of channel history to Claude. Saves tokens, keeps
+    // latency stable as the cache grows.
+    const candidates = cache.searchByTerms(text, maxCandidates);
+    if (candidates.length === 0) {
+      logger.info('[result] no lexical candidates (no term overlap with any past thread)');
+      return;
+    }
+
+    const candidateIndices = candidates.map((c) => c.index);
+    const contextDocument = cache.toContextDocument({ indices: candidateIndices });
+    logger.info(
+      `[matcher] sending ${candidateIndices.length} candidate(s) to Claude (top BM25 score=${candidates[0].score.toFixed(2)})`,
+    );
 
     const { matches, suggestedReply } = await matcher.findMatches({
       newQuestion: text,
@@ -94,8 +126,9 @@ app.message(async ({ message, client, logger }) => {
 
     logger.info(`[result] ${matches.length} match(es), top conf=${matches[0].confidence}`);
 
-    // Build the threaded reply with citations
-    const replyText = formatReply({
+    // Build the threaded reply with citations. Resolves any missing permalinks
+    // lazily — the bulk cache build skips them to avoid Slack rate limits.
+    const replyText = await formatReply({
       suggestedReply,
       matches,
       cache,
@@ -108,24 +141,30 @@ app.message(async ({ message, client, logger }) => {
       unfurl_links: false,
     });
 
-    // Add the new question to the cache so future questions can match against it too
-    cache.upsert({
-      ts: message.ts,
-      permalink: (await client.chat.getPermalink({
+    // Add the new question to the cache so future questions can match against it too.
+    // Non-fatal if the message was deleted between posting and here (message_not_found).
+    try {
+      const linkRes = await client.chat.getPermalink({
         channel: message.channel,
         message_ts: message.ts,
-      })).permalink || '',
-      user: message.user,
-      text,
-      replyCount: 0,
-      replies: [],
-    });
+      });
+      cache.upsert({
+        ts: message.ts,
+        permalink: linkRes.permalink || '',
+        user: message.user,
+        text,
+        replyCount: 0,
+        replies: [],
+      });
+    } catch (linkErr) {
+      logger.warn(`[cache-upsert] skipped (${linkErr.data?.error || linkErr.message})`);
+    }
   } catch (err) {
     logger.error('[error] handler failed:', err);
   }
 });
 
-function formatReply({ suggestedReply, matches, cache }) {
+async function formatReply({ suggestedReply, matches, cache }) {
   const lines = [];
   lines.push("👋 I found some past threads that look related:");
   lines.push('');
@@ -133,7 +172,8 @@ function formatReply({ suggestedReply, matches, cache }) {
   for (const m of matches.slice(0, 3)) {
     const t = cache.getByIndex(m.index);
     if (!t) continue;
-    const link = t.permalink || `(thread ts=${t.ts})`;
+    const permalink = await cache.getPermalink(m.index);
+    const link = permalink || `(thread ts=${t.ts})`;
     const snippet = t.text.replace(/\s+/g, ' ').slice(0, 120);
     const conf = Math.round(m.confidence * 100);
     lines.push(`• <${link}|Past thread> (${conf}% match) — ${m.reason}`);
@@ -152,16 +192,48 @@ function formatReply({ suggestedReply, matches, cache }) {
   return lines.join('\n');
 }
 
+async function scheduledRefresh() {
+  try {
+    console.log('[boot] scheduled incremental refresh starting...');
+    await cache.buildIncremental();
+  } catch (err) {
+    console.error('[boot] scheduled refresh failed:', err);
+  }
+}
+
 // Boot
 (async () => {
   await cache.load();
 
-  // If cache is missing or older than 24h, rebuild on startup
-  const stale = Date.now() - cache.lastBuildAt > 24 * 60 * 60 * 1000;
-  if (cache.threads.length === 0 || stale) {
-    console.log('[boot] building thread cache (this may take a few minutes for large channels)...');
+  // Treat a missing cachedHistoryDays (0) as "unknown coverage" — older cache
+  // files predate this field, so force one rebuild so we know what we have.
+  const coverageGrew = cache.cachedHistoryDays < historyDays;
+  const stale = Date.now() - cache.lastBuildAt > rebuildIntervalMs;
+
+  if (cache.threads.length === 0) {
+    console.log('[boot] no cache on disk, running full rebuild (this may take a few minutes)...');
     await cache.build();
+  } else if (coverageGrew) {
+    console.log(
+      `[boot] HISTORY_DAYS coverage grew (${cache.cachedHistoryDays || 'unknown'} -> ${historyDays}d), running full rebuild...`,
+    );
+    await cache.build();
+  } else if (stale) {
+    console.log(
+      `[boot] cache is older than ${rebuildIntervalDays}d, running incremental refresh...`,
+    );
+    await cache.buildIncremental();
+  } else {
+    console.log('[boot] cache is fresh, skipping rebuild');
   }
+
+  // Weekly (or REBUILD_INTERVAL_DAYS) incremental refresh while the bot runs.
+  // Incremental scans only the recent window, so this is cheap on Slack quota
+  // and adds no Claude tokens at all (BM25 index is rebuilt locally).
+  setInterval(scheduledRefresh, rebuildIntervalMs).unref();
+  console.log(
+    `[boot] scheduled incremental refresh every ${rebuildIntervalDays} day(s) while running`,
+  );
 
   if (useSocket) {
     await app.start();

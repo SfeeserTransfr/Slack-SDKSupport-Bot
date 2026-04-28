@@ -1,17 +1,16 @@
-import Anthropic from '@anthropic-ai/sdk';
-
-const MODEL = 'claude-sonnet-4-5';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 
 /**
- * Asks Claude to find threads in the channel history that look similar to a new question.
+ * Asks Claude (via the Agent SDK, which uses your local Claude Code auth)
+ * to find threads in the channel history that look similar to a new question.
+ *
  * Returns: { matches: [{ index, confidence, reason }], suggestedReply: string | null }
  *
- * We use prompt caching on the (large, stable) history dump so repeat calls are cheap —
- * after the first call, the history is cached for 5 min and re-uses cost ~10% of normal.
+ * Auth: this uses whatever Claude Code on your machine is logged in with —
+ * your Pro/Max subscription if you've authed that way. No API key needed.
  */
 export class SimilarityMatcher {
-  constructor({ apiKey, threshold = 0.55 }) {
-    this.client = new Anthropic({ apiKey });
+  constructor({ threshold = 0.55 } = {}) {
     this.threshold = threshold;
   }
 
@@ -29,15 +28,7 @@ Your job:
    - Uses a friendly, helpful tone
 4. If no strong matches exist, return an empty matches array and null suggestedReply.
 
-Be strict. A weak keyword overlap is not a match. Prefer 0-2 high-quality matches over 5 mediocre ones.
-
-Respond ONLY with valid JSON, no preamble, in this exact shape:
-{
-  "matches": [
-    { "index": <number>, "confidence": <0.0-1.0>, "reason": "<one sentence>" }
-  ],
-  "suggestedReply": "<string or null>"
-}`;
+Be strict. A weak keyword overlap is not a match. Prefer 0-2 high-quality matches over 5 mediocre ones.`;
 
     const userPrompt = `CHANNEL HISTORY:
 ${contextDocument}
@@ -47,65 +38,88 @@ ${contextDocument}
 NEW QUESTION:
 ${newQuestion}
 
-Return JSON now.`;
+Return ONLY the structured JSON output. Do not use any tools.`;
 
-    const res = await this.client.messages.create({
-      model: MODEL,
-      max_tokens: 1024,
-      system: [
-        { type: 'text', text: systemPrompt },
-      ],
-      messages: [
-        {
-          role: 'user',
-          content: [
-            // Cache the bulky history block so repeat questions in the same 5-min window
-            // skip re-processing the entire channel history.
-            {
-              type: 'text',
-              text: userPrompt,
-              cache_control: { type: 'ephemeral' },
+    // Structured output schema — the SDK guarantees the response matches this shape.
+    const schema = {
+      type: 'object',
+      properties: {
+        matches: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              index: { type: 'number' },
+              confidence: { type: 'number' },
+              reason: { type: 'string' },
             },
-          ],
+            required: ['index', 'confidence', 'reason'],
+            additionalProperties: false,
+          },
         },
-      ],
-    });
+        suggestedReply: {
+          type: ['string', 'null'],
+        },
+      },
+      required: ['matches', 'suggestedReply'],
+      additionalProperties: false,
+    };
 
-    const text = res.content
-      .filter((b) => b.type === 'text')
-      .map((b) => b.text)
-      .join('');
+    let parsed = null;
+    let rawResultText = '';
+    let resultSubtype = null;
 
-    const parsed = parseJsonLoose(text);
+    // The Agent SDK is built for tool-using coding agents — we don't need any tools here,
+    // so we lock it down: no allowed tools, no settings sources, one turn, structured response.
+    for await (const message of query({
+      prompt: userPrompt,
+      options: {
+        model: 'claude-sonnet-4-5',
+        systemPrompt,
+        allowedTools: [],
+        settingSources: [],
+        maxTurns: 3,
+        outputFormat: {
+          type: 'json_schema',
+          schema,
+        },
+      },
+    })) {
+      if (message.type === 'result') {
+        resultSubtype = message.subtype;
+        if (message.subtype === 'success') {
+          parsed = message.structured_output ?? null;
+          rawResultText = typeof message.result === 'string' ? message.result : '';
+        } else {
+          console.warn(`[matcher] result subtype=${message.subtype}`, message);
+        }
+      }
+    }
+
+    // Fallback: if structured_output wasn't populated (older SDK, strict mode failed,
+    // etc.), try to parse the text result as JSON.
+    if (!parsed && rawResultText) {
+      const jsonMatch = rawResultText.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          parsed = JSON.parse(jsonMatch[0]);
+        } catch (err) {
+          console.warn('[matcher] failed to parse fallback JSON:', err.message);
+        }
+      }
+    }
+
     if (!parsed) {
-      console.warn('[matcher] could not parse Claude response:', text.slice(0, 200));
+      console.warn(
+        `[matcher] no structured output returned (subtype=${resultSubtype}, raw len=${rawResultText.length})`,
+      );
+      if (rawResultText) console.warn('[matcher] raw preview:', rawResultText.slice(0, 500));
       return { matches: [], suggestedReply: null };
     }
 
-    // Filter by confidence threshold so we don't post on weak matches
     const matches = (parsed.matches || []).filter((m) => m.confidence >= this.threshold);
     const suggestedReply = matches.length > 0 ? parsed.suggestedReply : null;
 
     return { matches, suggestedReply };
-  }
-}
-
-/**
- * Claude usually returns clean JSON when asked, but occasionally wraps it in ```json fences
- * or adds a stray sentence. Be forgiving.
- */
-function parseJsonLoose(text) {
-  const cleaned = text.replace(/```json\s*|\s*```/g, '').trim();
-  try {
-    return JSON.parse(cleaned);
-  } catch (_) {
-    // Try extracting the first {...} block
-    const match = cleaned.match(/\{[\s\S]*\}/);
-    if (!match) return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch (_) {
-      return null;
-    }
   }
 }

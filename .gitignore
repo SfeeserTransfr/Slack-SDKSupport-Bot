@@ -1,0 +1,25 @@
+# Dependencies — regenerated via `npm install`
+node_modules/
+
+# Secrets — never commit
+.env
+.env.local
+.env.*.local
+
+# Local cache — regenerated on boot
+.thread-cache.json
+*.thread-cache.json
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Node
+.npm
+.node_repl_history
