@@ -3,6 +3,7 @@ import bolt from '@slack/bolt';
 const { App, LogLevel } = bolt;
 import { ThreadCache } from './thread-cache.js';
 import { SimilarityMatcher } from './matcher.js';
+import { runWeeklyChangelog, scheduleWeeklyChangelog } from './weekly-changelog.js';
 
 const {
   SLACK_BOT_TOKEN,
@@ -15,6 +16,18 @@ const {
   REBUILD_INTERVAL_DAYS = '7',
   USE_SOCKET_MODE = 'true',
   PORT = '3000',
+  // Weekly changelog (second service). All optional — if JIRA_API_TOKEN is
+  // unset, the scheduler logs a warning at boot and stays disabled.
+  CHANGELOG_CHANNEL_ID,
+  CHANGELOG_TIMEZONE = 'America/New_York',
+  CHANGELOG_FIRE_DAY = 'Fri',
+  CHANGELOG_FIRE_HOUR = '17',
+  CHANGELOG_DAYS_BACK = '7',
+  CHANGELOG_REPOS,
+  GITHUB_ORG = 'Transfr-Inc',
+  JIRA_EMAIL,
+  JIRA_API_TOKEN,
+  JIRA_BASE_URL = 'https://transfrvr.atlassian.net',
 } = process.env;
 
 const historyDays = parseInt(HISTORY_DAYS, 10);
@@ -234,6 +247,38 @@ async function scheduledRefresh() {
   console.log(
     `[boot] scheduled incremental refresh every ${rebuildIntervalDays} day(s) while running`,
   );
+
+  // Second service: weekly SDK changelog. Independent of the matcher — pulls
+  // GitHub + Jira data and posts a user-facing summary every Friday at 5pm ET
+  // by default. Stays dormant if Jira credentials aren't configured.
+  if (JIRA_EMAIL && JIRA_API_TOKEN) {
+    const changelogChannel = CHANGELOG_CHANNEL_ID || SUPPORT_CHANNEL_ID;
+    const repos = CHANGELOG_REPOS
+      ? CHANGELOG_REPOS.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    scheduleWeeklyChangelog({
+      fireDay: CHANGELOG_FIRE_DAY,
+      fireHour: parseInt(CHANGELOG_FIRE_HOUR, 10),
+      timezone: CHANGELOG_TIMEZONE,
+      log: console,
+      run: () =>
+        runWeeklyChangelog({
+          slackClient: app.client,
+          channelId: changelogChannel,
+          org: GITHUB_ORG,
+          repos,
+          jiraEmail: JIRA_EMAIL,
+          jiraApiToken: JIRA_API_TOKEN,
+          jiraBaseUrl: JIRA_BASE_URL,
+          daysBack: parseInt(CHANGELOG_DAYS_BACK, 10),
+          log: console,
+        }),
+    });
+  } else {
+    console.log(
+      '[boot] weekly changelog disabled (set JIRA_EMAIL + JIRA_API_TOKEN to enable)',
+    );
+  }
 
   if (useSocket) {
     await app.start();

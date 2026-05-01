@@ -5,9 +5,21 @@ making changes — it captures non-obvious gotchas we hit while building this.
 
 ## What this project is
 
-A Slackbot for `#sdk2-sim-support` that watches new questions, finds similar
-past threads via Claude, and replies in-thread with citations + a suggested
-solution. Source files live at the **repo root**, not in `src/`. The bot uses:
+A Slackbot for `#sdk2-sim-support` running **two independent services** out
+of one process. Source files live at the **repo root**, not in `src/`.
+
+**Service 1 — Similar-thread matcher** (original feature):
+Watches new questions, finds similar past threads via Claude, replies
+in-thread with citations + a suggested solution.
+
+**Service 2 — Weekly SDK changelog** (added later):
+Every Friday at 5pm ET (configurable), pulls merged PRs to `develop` from
+the four SDK repos plus Jira tickets resolved that week, has Claude write
+end-user-facing summaries grouped by theme, attributes each item to its
+authors + reviewers, and posts to `#sdk2-sim-support`. Independent of the
+matcher — disabled at boot if `JIRA_API_TOKEN` is unset.
+
+Shared infrastructure:
 
 - **`@slack/bolt`** in Socket Mode (no public URL needed for local dev).
 - **`@anthropic-ai/claude-agent-sdk`** to call Claude. Auth flows through the
@@ -17,18 +29,26 @@ solution. Source files live at the **repo root**, not in `src/`. The bot uses:
   payload stays ~15K tokens regardless of cache size.
 - **`.thread-cache.json`** on disk for warm restarts and weekly incremental
   refreshes.
+- **`gh` CLI** (locally authenticated, separate from Claude auth) for GitHub
+  data — see Service 2 gotchas below.
+- **Atlassian REST API** with email + API token for Jira data.
 
 ## File map
 
 | File | Role |
 |---|---|
-| `index.js` | Slack event handler, main loop, weekly refresh scheduler. |
+| `index.js` | Boot, Slack event handler, both schedulers wired up. |
 | `thread-cache.js` | Slack history fetcher, on-disk cache, BM25 search, incremental builder. |
-| `matcher.js` | Calls Claude via Agent SDK, parses structured output. |
+| `matcher.js` | Service 1 — calls Claude via Agent SDK, parses structured output. |
+| `weekly-changelog.js` | Service 2 — fetches PRs/Jira, resolves users, renders, posts. Also exports `scheduleWeeklyChangelog()`. |
+| `changelog-summarizer.js` | Service 2 — Claude wrapper that turns raw bundle into grouped summaries. |
+| `run-changelog.js` | Standalone runner (`npm run changelog`, supports `--dry-run`). |
 | `build-cache.js` | Standalone cache rebuilder for cron / manual runs. Supports `--incremental`. |
 | `start-bot.ps1` / `stop-bot.ps1` | Windows launcher / killer scripts. |
 | `.env` | Secrets and tunables. **Do not commit.** |
 | `.thread-cache.json` | Persisted thread cache. Safe to delete — will be rebuilt on boot. |
+| `.user-map.json` | Service 2 cache of GitHub login → Slack ID and Jira accountId → Slack ID. Safe to delete (rebuilt on next run, but takes longer). |
+| `.changelog-last-fire.json` | Service 2 idempotency guard so a restart inside the firing window doesn't double-post. Safe to delete. |
 
 ## Critical gotchas (real bugs we hit)
 
@@ -85,6 +105,57 @@ solution. Source files live at the **repo root**, not in `src/`. The bot uses:
    `HISTORY_DAYS`, manually delete `.thread-cache.json` to force a rebuild
    (or let the next weekly incremental trim it via the cutoff filter).
 
+8. **(Service 2) The `@​Name` mention format is intentional.** The render
+   uses `@` + a zero-width space (U+200B) + the display name. It looks like
+   a Slack mention but does NOT trigger a notification. We chose this over
+   real `<@USERID>` mentions to avoid pinging 5–7 people every Friday for
+   a low-urgency post. If you ever switch to live mentions, route them
+   through a thread reply, not the parent message.
+
+9. **(Service 2) Claude does NOT do attribution.** The summarizer returns
+   groups + summaries + which PR/ticket IDs each item references. The
+   renderer in `weekly-changelog.js` mechanically derives builders/reviewers
+   from the original PR + ticket data. This was deliberate: when Claude was
+   given person names in the bundle, it occasionally swapped them or
+   invented reviewer credits. Keep this separation.
+
+10. **(Service 2) The Jira `componentMatch()` JQL function is not enabled
+    on the transfrvr.atlassian.net instance.** Confirmed empirically: the
+    query returned zero issues even when `component = "SDK-Core"` returned
+    them. We list each SDK component by name in `fetchSdkTicketsResolvedSince`.
+    If a new SDK-* component is created, add it to that list.
+
+11. **(Service 2) PR review states matter for credits.** The renderer
+    counts reviewers whose latest review is `APPROVED`, `CHANGES_REQUESTED`,
+    or `DISMISSED` — and skips `COMMENTED` / `PENDING` plus self-reviews
+    (the PR author commenting on their own PR). DISMISSED reviews are still
+    a real review of the code, so they get credit; the user explicitly asked
+    for this. Don't drop them.
+
+12. **(Service 2) Scheduler uses minute-poll, not setTimeout to a target
+    time.** `scheduleWeeklyChangelog` ticks every 60s, checks if it's
+    inside the [fireHour, fireHour+1) window in the configured timezone on
+    the configured day, and gates with a `lastFireDate` file so a restart
+    in the firing window can't double-post. This is more robust to DST,
+    clock drift, and process restarts than computing ms-until-next-Friday.
+    **Two guards** stop duplicate fires:
+    (a) An in-process `inFlight` boolean set synchronously at the top of
+    each tick — needed because the pipeline takes 30–60s while the poll is
+    60s, so without the flag two ticks can both pass `dueDateOrNull` before
+    either finishes. We hit this in production on May 1, 2026 (laptop slept
+    through the firing window, woke up, and posted twice).
+    (b) `LAST_FIRE_PATH` is written **before** `run()`, not after — so a
+    process crash mid-run or a concurrent bot instance can't refire today.
+    Tradeoff: a `run()` failure means we miss this week's post; recover
+    with `npm run changelog`.
+
+13. **(Service 2) `gh` must be on PATH at the bot's runtime.** On Windows
+    the installer puts it at `C:\Program Files\GitHub CLI`. If you launch
+    the bot from a fresh PowerShell that hasn't refreshed PATH, the bot
+    will throw `gh pr list failed`. `start-bot.ps1` opens a new shell so
+    this is rarely an issue, but worth knowing if you launch via VS Code
+    integrated terminal in a long-lived window.
+
 ## Code conventions
 
 - **ESM** (`"type": "module"` in `package.json`). Use `import` not `require`.
@@ -99,8 +170,11 @@ solution. Source files live at the **repo root**, not in `src/`. The bot uses:
   - `[event]` raw inbound Slack message events
   - `[new]` events that passed all filters and will be processed
   - `[skip]` events filtered out (with reason)
-  - `[matcher]` Claude calls and their results
+  - `[matcher]` Service 1 Claude calls and their results
   - `[result]` match outcomes
+  - `[changelog]` Service 2 pipeline progress
+  - `[changelog-summarizer]` Service 2 Claude calls
+  - `[user-map]` Service 2 GitHub/Jira → Slack identity resolution
   - `[error]` recoverable handler failures
   - `[fatal]` unrecoverable boot/runtime errors
 - **Slack API errors:** prefer `err.data?.error || err.message` for friendly
@@ -139,6 +213,16 @@ Mode connections cause event delivery to round-robin and look broken.
 | `MAX_MATCHER_CANDIDATES` | no | 50 | BM25 top-N sent to Claude. |
 | `REBUILD_INTERVAL_DAYS` | no | 7 | Weekly auto-refresh + boot staleness threshold. |
 | `USE_SOCKET_MODE` | no | true | Set `false` for HTTP / `PORT` deploys. |
+| `JIRA_EMAIL` | for Service 2 | — | Atlassian account email that owns the API token. |
+| `JIRA_API_TOKEN` | for Service 2 | — | id.atlassian.com → Manage Account → Security → API tokens. **Service 2 stays disabled if unset.** |
+| `JIRA_BASE_URL` | no | `https://transfrvr.atlassian.net` | — |
+| `GITHUB_ORG` | no | `Transfr-Inc` | — |
+| `CHANGELOG_REPOS` | no | the four SDK repos | Comma-separated. |
+| `CHANGELOG_CHANNEL_ID` | no | `SUPPORT_CHANNEL_ID` | Where to post the weekly changelog. |
+| `CHANGELOG_FIRE_DAY` | no | `Fri` | 3-letter en-US weekday. |
+| `CHANGELOG_FIRE_HOUR` | no | 17 | Hour-of-day, 0–23. |
+| `CHANGELOG_TIMEZONE` | no | `America/New_York` | IANA TZ name. |
+| `CHANGELOG_DAYS_BACK` | no | 7 | Window size. Match this to your fire cadence. |
 
 ## Common tasks
 
@@ -160,10 +244,33 @@ optimization is usually `MAX_MATCHER_CANDIDATES` or `HISTORY_DAYS`, not
 `build()` cadence.
 
 ### "Switch off the Pro/Max subscription auth to API auth"
-Change the `query()` call in `matcher.js` to authenticate via `ANTHROPIC_API_KEY`
-or AWS Bedrock instead. This is required before any team-facing deployment —
-Anthropic's terms don't allow distributing apps that authenticate via someone
-else's claude.ai subscription. Slack/cache code stays unchanged.
+Change the `query()` call in `matcher.js` **and** `changelog-summarizer.js`
+to authenticate via `ANTHROPIC_API_KEY` or AWS Bedrock instead. This is
+required before any team-facing deployment — Anthropic's terms don't allow
+distributing apps that authenticate via someone else's claude.ai
+subscription. Slack/cache code stays unchanged.
+
+### "Run the weekly changelog manually"
+```
+npm run changelog                # post to the configured channel
+npm run changelog -- --dry-run   # render to stdout, don't post
+```
+Useful for sanity-checking output before Friday, or for catching up if the
+bot was down at fire time.
+
+### "Add a new SDK repo to the changelog"
+Add it to `CHANGELOG_REPOS` in `.env`, comma-separated. No code change needed.
+If the repo's primary integration branch isn't `develop`, you'll need to edit
+the `--base develop` flag in `fetchMergedPrs` — for now the assumption is hard-coded.
+
+### "A contributor's name doesn't show up in attributions"
+Check `.user-map.json` for an entry with `slackId: null`. The resolver tries:
+(1) `gh api users/<login>` for a real-name lookup, then
+(2) Slack `users.lookupByEmail` if GitHub returned a public email, then
+(3) Slack `users.list` scan matching display name.
+If all three fail (private GitHub email + Slack display name doesn't match the
+GitHub real name), the safest fix is to manually edit `.user-map.json` once
+and the bot will respect it from then on.
 
 ## Things to **not** do
 

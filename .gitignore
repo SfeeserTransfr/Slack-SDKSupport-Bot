@@ -10,6 +10,10 @@ node_modules/
 .thread-cache.json
 *.thread-cache.json
 
+# Changelog service local state — regenerated on demand
+.user-map.json
+.changelog-last-fire.json
+
 # Logs
 *.log
 npm-debug.log*
