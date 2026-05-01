@@ -74,7 +74,7 @@ Return ONLY the structured JSON output. Do not use any tools.`;
     for await (const message of query({
       prompt: userPrompt,
       options: {
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-4-6',
         systemPrompt,
         allowedTools: [],
         settingSources: [],

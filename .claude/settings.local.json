@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -match 'index\\\\.js' } | Select-Object ProcessId, CommandLine, CreationDate)",
+      "PowerShell(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\")",
+      "Bash(node index.js)",
+      "Bash(tee -a bot.log)",
+      "Bash(claude -p \"ping\")",
+      "Bash(echo \"---exit=$?---\")"
+    ]
+  }
+}
