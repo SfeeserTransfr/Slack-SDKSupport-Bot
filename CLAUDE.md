@@ -42,6 +42,7 @@ Shared infrastructure:
 | `matcher.js` | Service 1 — calls Claude via Agent SDK, parses structured output. |
 | `weekly-changelog.js` | Service 2 — fetches PRs/Jira, resolves users, renders, posts. Also exports `scheduleWeeklyChangelog()`. |
 | `changelog-summarizer.js` | Service 2 — Claude wrapper that turns raw bundle into grouped summaries. |
+| `confluence-publisher.js` | **Prototype** (branch `prototype/confluence-archive`) — mirrors each week's changelog to a single Confluence page. Activated by setting `CONFLUENCE_SPACE_KEY`. |
 | `run-changelog.js` | Standalone runner (`npm run changelog`, supports `--dry-run`). |
 | `build-cache.js` | Standalone cache rebuilder for cron / manual runs. Supports `--incremental`. |
 | `start-bot.ps1` / `stop-bot.ps1` | Windows launcher / killer scripts. |
@@ -49,6 +50,8 @@ Shared infrastructure:
 | `.thread-cache.json` | Persisted thread cache. Safe to delete — will be rebuilt on boot. |
 | `.user-map.json` | Service 2 cache of GitHub login → Slack ID and Jira accountId → Slack ID. Safe to delete (rebuilt on next run, but takes longer). |
 | `.changelog-last-fire.json` | Service 2 idempotency guard so a restart inside the firing window doesn't double-post. Safe to delete. |
+| `.confluence-history.json` | (Prototype) Local cache of every published week's HTML. The bot re-renders the full Confluence page from this each Friday. Safe to delete only if the Confluence page is also reset. |
+| `.confluence-page.json` | (Prototype) Cached Confluence page id so we don't re-search by title each week. Safe to delete. |
 
 ## Critical gotchas (real bugs we hit)
 
@@ -156,6 +159,22 @@ Shared infrastructure:
     this is rarely an issue, but worth knowing if you launch via VS Code
     integrated terminal in a long-lived window.
 
+14. **(Prototype, Confluence mirror) The bot OWNS the Confluence page.**
+    Every Friday `confluence-publisher.js` re-renders the entire page body
+    from `.confluence-history.json` (the local source of truth) and PUTs
+    it. Manual edits in Confluence between Fridays will be **overwritten**.
+    This was a deliberate choice: parsing-and-merging the live storage
+    format is brittle across Confluence quirks, and this is a prototype.
+    If we promote it, revisit by either (a) using HTML comment markers to
+    delimit a bot-managed region, or (b) splitting per-week into child
+    pages so each is independently authored.
+
+15. **(Prototype, Confluence mirror) Failures to publish to Confluence
+    are non-fatal.** The Slack post is the user-facing artifact and we
+    don't roll it back if Confluence fails. The error is logged with
+    `[error]` prefix and the run completes successfully. Don't change
+    this — Confluence flakiness shouldn't block the weekly Slack post.
+
 ## Code conventions
 
 - **ESM** (`"type": "module"` in `package.json`). Use `import` not `require`.
@@ -175,6 +194,7 @@ Shared infrastructure:
   - `[changelog]` Service 2 pipeline progress
   - `[changelog-summarizer]` Service 2 Claude calls
   - `[user-map]` Service 2 GitHub/Jira → Slack identity resolution
+  - `[confluence]` Prototype Confluence mirror progress
   - `[error]` recoverable handler failures
   - `[fatal]` unrecoverable boot/runtime errors
 - **Slack API errors:** prefer `err.data?.error || err.message` for friendly
@@ -223,6 +243,9 @@ Mode connections cause event delivery to round-robin and look broken.
 | `CHANGELOG_FIRE_HOUR` | no | 17 | Hour-of-day, 0–23. |
 | `CHANGELOG_TIMEZONE` | no | `America/New_York` | IANA TZ name. |
 | `CHANGELOG_DAYS_BACK` | no | 7 | Window size. Match this to your fire cadence. |
+| `CONFLUENCE_SPACE_KEY` | for prototype | — | Confluence space key (e.g. `SDK`). **Unset = Confluence mirror disabled.** |
+| `CONFLUENCE_PAGE_TITLE` | no | `SDK Weekly Changelog` | Title of the aggregate page. |
+| `CONFLUENCE_PARENT_PAGE_ID` | no | — | If set, new page is created under this parent. Only used the first time. |
 
 ## Common tasks
 

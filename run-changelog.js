@@ -23,9 +23,13 @@ const {
   JIRA_API_TOKEN,
   JIRA_BASE_URL = 'https://transfrvr.atlassian.net',
   CHANGELOG_DAYS_BACK = '7',
+  CONFLUENCE_SPACE_KEY,
+  CONFLUENCE_PAGE_TITLE,
+  CONFLUENCE_PARENT_PAGE_ID,
 } = process.env;
 
 const dryRun = process.argv.includes('--dry-run');
+const skipSlack = process.argv.includes('--skip-slack');
 
 if (!SLACK_BOT_TOKEN) {
   console.error('Missing SLACK_BOT_TOKEN');
@@ -53,7 +57,11 @@ try {
     jiraApiToken: JIRA_API_TOKEN,
     jiraBaseUrl: JIRA_BASE_URL,
     daysBack: parseInt(CHANGELOG_DAYS_BACK, 10),
+    confluenceSpaceKey: CONFLUENCE_SPACE_KEY,
+    confluencePageTitle: CONFLUENCE_PAGE_TITLE,
+    confluenceParentPageId: CONFLUENCE_PARENT_PAGE_ID,
     dryRun,
+    skipSlack,
     log: console,
   });
   if (dryRun && result?.rendered) {

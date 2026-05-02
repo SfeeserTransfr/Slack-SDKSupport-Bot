@@ -3,6 +3,7 @@ import { promisify } from 'util';
 import fs from 'fs/promises';
 import path from 'path';
 import { ChangelogSummarizer } from './changelog-summarizer.js';
+import { publishToConfluence } from './confluence-publisher.js';
 
 const execFileP = promisify(execFile);
 
@@ -47,6 +48,15 @@ export async function runWeeklyChangelog({
   jiraCloudId,
   daysBack = 7,
   dryRun = false,
+  // Optional Confluence mirror (prototype). Skipped entirely if spaceKey is unset.
+  confluenceSpaceKey,
+  confluencePageTitle,
+  confluenceParentPageId,
+  // Prototype testing aid: run the whole pipeline (Claude, Confluence) but
+  // skip the chat.postMessage call. Useful for iterating on the Confluence
+  // publisher without re-posting to Slack. Don't ship a production fire that
+  // sets this — there'd be a Confluence record with no Slack counterpart.
+  skipSlack = false,
   log = console,
 } = {}) {
   if (!slackClient) throw new Error('runWeeklyChangelog: slackClient is required');
@@ -202,14 +212,48 @@ export async function runWeeklyChangelog({
     return { rendered, groups, bundle };
   }
 
-  const res = await slackClient.chat.postMessage({
-    channel: channelId,
-    text: rendered,
-    unfurl_links: false,
-    unfurl_media: false,
-  });
-  log.info(`[changelog] posted to ${channelId} (ts=${res.ts})`);
-  return { rendered, groups, bundle, ts: res.ts };
+  let postTs = null;
+  if (skipSlack) {
+    log.info('[changelog] skipSlack=true — not calling chat.postMessage');
+  } else {
+    const res = await slackClient.chat.postMessage({
+      channel: channelId,
+      text: rendered,
+      unfurl_links: false,
+      unfurl_media: false,
+    });
+    postTs = res.ts;
+    log.info(`[changelog] posted to ${channelId} (ts=${res.ts})`);
+  }
+
+  // Optional second destination: Confluence aggregate page. Failures here
+  // don't roll back the Slack post — we already shipped the user-facing
+  // artifact. Just log and move on.
+  let confluence = null;
+  if (confluenceSpaceKey) {
+    try {
+      confluence = await publishToConfluence({
+        groups,
+        prs: allPrs,
+        tickets: allTickets,
+        userMap,
+        weekStart: weekStartIso,
+        weekEnd: weekEndIso,
+        jiraEmail,
+        jiraApiToken,
+        jiraBaseUrl,
+        spaceKey: confluenceSpaceKey,
+        pageTitle: confluencePageTitle,
+        parentPageId: confluenceParentPageId,
+        log,
+      });
+      if (confluence?.url) log.info(`[changelog] confluence: ${confluence.url}`);
+    } catch (err) {
+      log.error?.('[changelog] confluence publish failed (non-fatal):', err.message || err);
+    }
+  }
+
+  return { rendered, groups, bundle, ts: postTs, confluence };
 }
 
 // ---------- GitHub ----------

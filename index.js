@@ -28,6 +28,10 @@ const {
   JIRA_EMAIL,
   JIRA_API_TOKEN,
   JIRA_BASE_URL = 'https://transfrvr.atlassian.net',
+  // Confluence mirror (prototype). Leave CONFLUENCE_SPACE_KEY unset to disable.
+  CONFLUENCE_SPACE_KEY,
+  CONFLUENCE_PAGE_TITLE,
+  CONFLUENCE_PARENT_PAGE_ID,
 } = process.env;
 
 const historyDays = parseInt(HISTORY_DAYS, 10);
@@ -271,6 +275,9 @@ async function scheduledRefresh() {
           jiraApiToken: JIRA_API_TOKEN,
           jiraBaseUrl: JIRA_BASE_URL,
           daysBack: parseInt(CHANGELOG_DAYS_BACK, 10),
+          confluenceSpaceKey: CONFLUENCE_SPACE_KEY,
+          confluencePageTitle: CONFLUENCE_PAGE_TITLE,
+          confluenceParentPageId: CONFLUENCE_PARENT_PAGE_ID,
           log: console,
         }),
     });
