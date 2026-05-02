@@ -156,9 +156,14 @@ function renderWeekHtml({ groups, prs, tickets, userMap, weekStart, weekEnd, jir
         ...itemTickets.map(
           (t) => `<a href="${escapeHtml(`${jiraBaseUrl}/browse/${t.key}`)}">${escapeHtml(t.key)}</a>`,
         ),
-        ...itemPrs.map(
-          (p) => `<a href="${escapeHtml(p.url)}">${escapeHtml(shortRepoName(p.repo))} #${p.number}</a>`,
-        ),
+        ...itemPrs.map((p) => {
+          const prAnchor = `<a href="${escapeHtml(p.url)}">${escapeHtml(shortRepoName(p.repo))} #${p.number}</a>`;
+          if (!p.developVersion) return prAnchor;
+          // Mirror the Slack renderer: PR link + version link to release tag.
+          const releaseUrl = p.url.replace(/\/pull\/\d+$/, `/releases/tag/${p.developVersion}`);
+          const releaseAnchor = `<a href="${escapeHtml(releaseUrl)}">${escapeHtml(p.developVersion)}</a>`;
+          return `${prAnchor} (${releaseAnchor})`;
+        }),
       ];
 
       lines.push('<li>');

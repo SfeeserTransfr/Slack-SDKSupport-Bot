@@ -175,6 +175,20 @@ Shared infrastructure:
     `[error]` prefix and the run completes successfully. Don't change
     this — Confluence flakiness shouldn't block the weekly Slack post.
 
+16. **(Service 2) Develop release versions come from `transfrbot`.**
+    `extractDevelopVersion` in `weekly-changelog.js` scans PR comments for
+    the semantic-release notice "included in version X.Y.Z-develop.NN" and
+    surfaces only the develop pre-release (per user instruction — stable
+    releases are intentionally hidden). Two real-world cases the code
+    handles: (a) PR has both develop and stable comments (most common —
+    we want the develop one, which always appears first chronologically);
+    (b) PR has only a stable comment (e.g. QATools #4 in the May 1 2026
+    run) — we render the PR link with no `(version)` suffix. Match is
+    by content pattern, not author name, so a future bot rename doesn't
+    break attribution. If semantic-release ever changes its phrasing,
+    update the regex here and update both renderers (Slack +
+    Confluence).
+
 ## Code conventions
 
 - **ESM** (`"type": "module"` in `package.json`). Use `import` not `require`.

@@ -261,7 +261,8 @@ export async function runWeeklyChangelog({
 async function fetchMergedPrs({ org, repo, sinceIso }) {
   // We use --base develop so working/stable branches are excluded by design.
   // We pull `reviews` so we can credit reviewers later — author-self comments
-  // are filtered in renderChangelog().
+  // are filtered in renderChangelog(). We pull `comments` to find the
+  // semantic-release bot's "included in version X.Y.Z-develop.NN" notice.
   const args = [
     'pr', 'list',
     '--repo', `${org}/${repo}`,
@@ -269,7 +270,7 @@ async function fetchMergedPrs({ org, repo, sinceIso }) {
     '--state', 'merged',
     '--search', `merged:>=${sinceIso}`,
     '--limit', '50',
-    '--json', 'number,title,body,mergedAt,author,url,reviews',
+    '--json', 'number,title,body,mergedAt,author,url,reviews,comments',
   ];
   let stdout;
   try {
@@ -278,7 +279,32 @@ async function fetchMergedPrs({ org, repo, sinceIso }) {
     // gh exits non-zero on auth failure / rate limit — surface it cleanly.
     throw new Error(`gh pr list failed for ${repo}: ${err.stderr || err.message}`);
   }
-  return JSON.parse(stdout || '[]');
+  const prs = JSON.parse(stdout || '[]');
+  for (const pr of prs) {
+    pr.developVersion = extractDevelopVersion(pr);
+  }
+  return prs;
+}
+
+// semantic-release leaves two comments per PR — one for the develop pre-release
+// (e.g. "8.0.0-develop.30") and one for the eventual stable release ("8.1.0").
+// We surface only the develop version: that's what users in #sdk2-sim-support
+// need to grab the package containing this week's changes. PRs that only ever
+// shipped to stable (no develop pre-release) return null and render without a
+// version — see QATools #4 in the May 1 2026 run.
+function extractDevelopVersion(pr) {
+  for (const c of pr.comments || []) {
+    // Match by content pattern, not author, in case the bot is renamed.
+    // The phrase is specific enough that it won't match human comments.
+    const m = c.body?.match(/included in version\s+(\d+\.\d+\.\d+-develop(?:\.\d+)?)/i);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+// pr.url -> https://github.com/{org}/{repo}/releases/tag/{version}
+function releaseUrlFromPr(pr, version) {
+  return pr.url.replace(/\/pull\/\d+$/, `/releases/tag/${version}`);
 }
 
 // ---------- Jira ----------
@@ -519,9 +545,17 @@ function renderChangelog({ groups, prs, tickets, userMap, weekStart, weekEnd, or
 
       const refs = [
         ...itemTickets.map((t) => slackLink(`${jiraBaseUrl}/browse/${t.key}`, t.key)),
-        ...itemPrs.map((p) =>
-          slackLink(p.url, `${shortRepoName(p.repo)} #${p.number}`),
-        ),
+        ...itemPrs.map((p) => {
+          const prLink = slackLink(p.url, `${shortRepoName(p.repo)} #${p.number}`);
+          if (!p.developVersion) return prLink;
+          // Link the version itself to the GitHub release tag so users can
+          // jump straight to release notes from the changelog.
+          const releaseLink = slackLink(
+            releaseUrlFromPr(p, p.developVersion),
+            p.developVersion,
+          );
+          return `${prLink} (${releaseLink})`;
+        }),
       ];
 
       lines.push(`• ${item.summary}`);
