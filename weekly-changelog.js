@@ -47,6 +47,11 @@ export async function runWeeklyChangelog({
   jiraBaseUrl = 'https://transfrvr.atlassian.net',
   jiraCloudId,
   daysBack = 7,
+  // Optional window-start override. If set, takes precedence over daysBack.
+  // YYYY-MM-DD string or Date. Used by the scheduler to auto-bundle missed
+  // weeks: passes the last fire date so the next post covers everything
+  // since then, not just the last 7 days.
+  since,
   dryRun = false,
   // Optional Confluence mirror (prototype). Skipped entirely if spaceKey is unset.
   confluenceSpaceKey,
@@ -66,7 +71,15 @@ export async function runWeeklyChangelog({
   }
 
   const now = new Date();
-  const weekStart = new Date(now.getTime() - daysBack * 24 * 60 * 60 * 1000);
+  let weekStart;
+  if (since) {
+    // Parse as a UTC date so "2026-06-05" means start-of-day UTC, consistent
+    // with how dueDateOrNull formats the lastFireDate.
+    weekStart = since instanceof Date ? since : new Date(`${since}T00:00:00Z`);
+    log.info(`[changelog] using since=${since} (overrides daysBack=${daysBack})`);
+  } else {
+    weekStart = new Date(now.getTime() - daysBack * 24 * 60 * 60 * 1000);
+  }
   const weekStartIso = weekStart.toISOString().slice(0, 10);
   const weekEndIso = now.toISOString().slice(0, 10);
 
@@ -643,19 +656,25 @@ export function scheduleWeeklyChangelog({
     if (inFlight) return;
     inFlight = true;
     try {
-      const fireDate = await dueDateOrNull({ fireDay, fireHour, timezone });
-      if (!fireDate) return;
+      const fireInfo = await dueDateOrNull({ fireDay, fireHour, timezone });
+      if (!fireInfo) return;
+      const { today, lastFireDate } = fireInfo;
 
-      log.info(`[changelog] firing scheduled run for ${fireDate}`);
+      const sinceSuffix = lastFireDate ? ` (catching up since last fire ${lastFireDate})` : '';
+      log.info(`[changelog] firing scheduled run for ${today}${sinceSuffix}`);
       // Persist BEFORE running so a process crash mid-run, a concurrent
       // bot instance, or a setInterval catch-up burst after wake-from-sleep
       // all see lastFireDate=today and skip. If run() throws, this week
       // gets skipped — recover with `npm run changelog`.
       await fs.writeFile(
         LAST_FIRE_PATH,
-        JSON.stringify({ lastFireDate: fireDate }, null, 2),
+        JSON.stringify({ lastFireDate: today }, null, 2),
       );
-      await run();
+      // Pass the previous lastFireDate as `since` so a missed-week run
+      // automatically covers the gap (last-fire → today) instead of only
+      // the default 7-day window. The callback should forward this to
+      // runWeeklyChangelog.
+      await run({ since: lastFireDate });
     } catch (err) {
       log.error?.('[changelog] scheduled run failed:', err);
     } finally {
@@ -698,5 +717,7 @@ async function dueDateOrNull({ fireDay, fireHour, timezone }) {
     last = null;
   }
   if (last === today) return null;
-  return today;
+  // Return both: today is the fire-marker, lastFireDate is the window-start
+  // hint for catch-up runs. lastFireDate is null on the very first fire.
+  return { today, lastFireDate: last || null };
 }

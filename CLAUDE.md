@@ -10,7 +10,10 @@ of one process. Source files live at the **repo root**, not in `src/`.
 
 **Service 1 — Similar-thread matcher** (original feature):
 Watches new questions, finds similar past threads via Claude, replies
-in-thread with citations + a suggested solution.
+in-thread with citations + a suggested solution. With `DOCS_REPLIES` set,
+it also searches the SDK docs site (transfr-inc.github.io) and can cite
+doc pages, or answer from docs alone. Newer information wins when sources
+disagree.
 
 **Service 2 — Weekly SDK changelog** (added later):
 Every Friday at 5pm ET (configurable), pulls merged PRs to `develop` from
@@ -25,8 +28,9 @@ Shared infrastructure:
 - **`@anthropic-ai/claude-agent-sdk`** to call Claude. Auth flows through the
   local `claude` CLI's login (Pro/Max subscription) — there is **no Anthropic
   API key** in this codebase by design.
-- **Local BM25 lexical pre-filter** (in `thread-cache.js`) so per-call Claude
-  payload stays ~15K tokens regardless of cache size.
+- **Local BM25 lexical pre-filter** (`bm25.js`, used by `thread-cache.js` and
+  `docs-cache.js`) so per-call Claude payload stays ~15–20K tokens regardless
+  of cache size.
 - **`.thread-cache.json`** on disk for warm restarts and weekly incremental
   refreshes.
 - **`gh` CLI** (locally authenticated, separate from Claude auth) for GitHub
@@ -39,7 +43,10 @@ Shared infrastructure:
 |---|---|
 | `index.js` | Boot, Slack event handler, both schedulers wired up. |
 | `thread-cache.js` | Slack history fetcher, on-disk cache, BM25 search, incremental builder. |
+| `docs-cache.js` | Service 1 — SDK docs copy built from the docs site's `index.json`, chunked BM25 search, page freshness. |
+| `bm25.js` | Shared BM25 index + tokenizer for threads and docs. |
 | `matcher.js` | Service 1 — calls Claude via Agent SDK, parses structured output. |
+| `reply-format.js` | Service 1 — builds the threaded Slack reply (threads + docs, newest first). |
 | `weekly-changelog.js` | Service 2 — fetches PRs/Jira, resolves users, renders, posts. Also exports `scheduleWeeklyChangelog()`. |
 | `changelog-summarizer.js` | Service 2 — Claude wrapper that turns raw bundle into grouped summaries. |
 | `confluence-publisher.js` | **Prototype** (branch `prototype/confluence-archive`) — mirrors each week's changelog to a single Confluence page. Activated by setting `CONFLUENCE_SPACE_KEY`. |
@@ -48,6 +55,8 @@ Shared infrastructure:
 | `start-bot.ps1` / `stop-bot.ps1` | Windows launcher / killer scripts. |
 | `.env` | Secrets and tunables. **Do not commit.** |
 | `.thread-cache.json` | Persisted thread cache. Safe to delete — will be rebuilt on boot. |
+| `.docs-cache.json` | Persisted docs copy + ETag. Safe to delete — refetched on boot. |
+| `.docs-shadow.jsonl` | Shadow mode: one line per docs-only reply the bot would have posted. Review it before switching `DOCS_REPLIES=on`. |
 | `.user-map.json` | Service 2 cache of GitHub login → Slack ID and Jira accountId → Slack ID. Safe to delete (rebuilt on next run, but takes longer). |
 | `.changelog-last-fire.json` | Service 2 idempotency guard so a restart inside the firing window doesn't double-post. Safe to delete. |
 | `.confluence-history.json` | (Prototype) Local cache of every published week's HTML. The bot re-renders the full Confluence page from this each Friday. Safe to delete only if the Confluence page is also reset. |
@@ -189,6 +198,33 @@ Shared infrastructure:
     update the regex here and update both renderers (Slack +
     Confluence).
 
+17. **(Docs) The docs come from DocFX's search index, not a crawl.**
+    `GET <site>/index.json` returns the full text of every page in one
+    request (~6.5 MB). Only `guides/` pages are kept; the ~3,400 generated
+    API pages swamp BM25 with type-name hits. Each page's text starts with
+    the docs build's badge (`N checks passing · <tier> · against
+    <package>@<sha> · <date>` or `Not machine-checked · <tier>`), which
+    `_parsePage` lifts into `checks` / `checkedAgainst` / `asOf` and strips
+    from the body. If the docs build changes the badge wording, pages still
+    load but lose their dates — check `[docs] fetched N pages (M
+    machine-checked)` after a docs redesign. A fetch that parses to zero
+    pages is treated as a failure and the previous copy is kept.
+
+18. **(Docs) Unchecked pages are undated on purpose.** Most "Not
+    machine-checked" pages are prose ported from the old ProProfs help
+    site, so the site's publish date would make them look newer than any
+    thread. `asOf` is the badge's check date, else a "Last reviewed:" date
+    in the page, else `null`. The matcher is told `as_of=unknown` pages
+    may be older than recent threads, and `reply-format.js` sorts them
+    last. Don't backfill `asOf` from the site's Last-Modified header.
+
+19. **(Docs) `DOCS_REPLIES` gates the new behavior.** `off` = threads
+    only. `shadow` = docs are sent to Claude and appear in replies that
+    already have a thread match, but a docs-only answer is appended to
+    `.docs-shadow.jsonl` instead of posted. `on` = docs-only answers post.
+    Docs-only answers reach external customers in the help-desk mirror, so
+    review the shadow log before flipping to `on`.
+
 ## Code conventions
 
 - **ESM** (`"type": "module"` in `package.json`). Use `import` not `require`.
@@ -205,6 +241,7 @@ Shared infrastructure:
   - `[skip]` events filtered out (with reason)
   - `[matcher]` Service 1 Claude calls and their results
   - `[result]` match outcomes
+  - `[docs]` docs fetch / refresh and shadow-mode decisions
   - `[changelog]` Service 2 pipeline progress
   - `[changelog-summarizer]` Service 2 Claude calls
   - `[user-map]` Service 2 GitHub/Jira → Slack identity resolution
@@ -247,6 +284,11 @@ Mode connections cause event delivery to round-robin and look broken.
 | `MAX_MATCHER_CANDIDATES` | no | 50 | BM25 top-N sent to Claude. |
 | `REBUILD_INTERVAL_DAYS` | no | 7 | Weekly auto-refresh + boot staleness threshold. |
 | `USE_SOCKET_MODE` | no | true | Set `false` for HTTP / `PORT` deploys. |
+| `DOCS_REPLIES` | no | `off` | `off` / `shadow` / `on` — see gotcha 19. |
+| `DOCS_SITE_URL` | no | `https://transfr-inc.github.io` | DocFX site root; must serve `/index.json`. |
+| `DOCS_CONFIDENCE_THRESHOLD` | no | 0.7 | Doc match gate. Stricter than threads because a doc match can post on its own. |
+| `MAX_DOC_CANDIDATES` | no | 8 | BM25 top-N doc pages sent to Claude (one ~1.5K-char excerpt each). |
+| `DOCS_REFRESH_HOURS` | no | 24 | Re-fetch interval; unchanged site costs one 304. |
 | `JIRA_EMAIL` | for Service 2 | — | Atlassian account email that owns the API token. |
 | `JIRA_API_TOKEN` | for Service 2 | — | id.atlassian.com → Manage Account → Security → API tokens. **Service 2 stays disabled if unset.** |
 | `JIRA_BASE_URL` | no | `https://transfrvr.atlassian.net` | — |
@@ -272,7 +314,8 @@ make production debugging painful.
 Most edits go in `matcher.js` (system prompt, schema, options) or
 `thread-cache.js` `toContextDocument` (formatting / truncation limits). Keep
 both consistent: if you change the `[N]` tag format, update `formatReply` in
-`index.js` too.
+`reply-format.js` too. Docs excerpts are rendered by `docs-cache.js`
+`toContextDocument` as `[D<N>]`; the matcher returns those in `docMatches`.
 
 ### "Speed up first-boot rebuild"
 The bottleneck is Slack rate limits, not our code. Don't reduce the 1.2s

@@ -14,7 +14,7 @@ import 'dotenv/config';
 import { WebClient } from '@slack/web-api';
 import { ThreadCache } from './thread-cache.js';
 
-const { SLACK_BOT_TOKEN, SUPPORT_CHANNEL_ID, HISTORY_DAYS = '360' } = process.env;
+const { SLACK_BOT_TOKEN, SUPPORT_CHANNEL_ID, HELPDESK_CHANNEL_ID, HISTORY_DAYS = '360' } = process.env;
 const incremental = process.argv.includes('--incremental');
 
 if (!SLACK_BOT_TOKEN || !SUPPORT_CHANNEL_ID) {
@@ -22,10 +22,18 @@ if (!SLACK_BOT_TOKEN || !SUPPORT_CHANNEL_ID) {
   process.exit(1);
 }
 
+const channelIds = [SUPPORT_CHANNEL_ID];
+const channelLabels = { [SUPPORT_CHANNEL_ID]: 'sdk-support' };
+if (HELPDESK_CHANNEL_ID) {
+  channelIds.push(HELPDESK_CHANNEL_ID);
+  channelLabels[HELPDESK_CHANNEL_ID] = 'helpdesk-mirror';
+}
+
 const client = new WebClient(SLACK_BOT_TOKEN);
 const cache = new ThreadCache({
   slackClient: client,
-  channelId: SUPPORT_CHANNEL_ID,
+  channelIds,
+  channelLabels,
   historyDays: parseInt(HISTORY_DAYS, 10),
 });
 

@@ -10,6 +10,10 @@ node_modules/
 .thread-cache.json
 *.thread-cache.json
 
+# SDK docs copy (regenerated from the site) and shadow-mode review log
+.docs-cache.json
+.docs-shadow.jsonl
+
 # Changelog service local state — regenerated on demand
 .user-map.json
 .changelog-last-fire.json
@@ -31,3 +35,9 @@ Thumbs.db
 # Node
 .npm
 .node_repl_history
+
+# Runtime state - lives with the running bot, copied by hand at host cutover
+.bot-heartbeat
+.bot.pid
+.bot-replies.json
+.helpdesk-tickets-seen.json
